@@ -36,28 +36,49 @@ FRAME = bytes(1024)
 class WordsTests(unittest.TestCase):
     def test_tokens_split_over_steps_make_one_word(self):
         words = seamless.Words()
-        self.assertEqual(words.feed(['▁Good', '▁mor']), ['Good'])
-        self.assertEqual(words.feed(['ning', '▁all']), ['morning'])
-        self.assertEqual(words.feed([], end=True), ['all'])
+        self.assertEqual(words.feed(['▁Good', '▁mor'], [0, .1, .2]), [('Good', .1)])
+        self.assertEqual(words.feed(['ning', '▁all'], [.3, .4, .5]), [('morning', .4)])
+        self.assertEqual(words.feed([], [.9], end=True), [('all', .9)])
 
     def test_a_token_without_the_word_mark_joins_the_open_word(self):
         words = seamless.Words()
-        self.assertEqual(words.feed(['▁We', "'", 're', '▁at', '▁gate', '▁4', '2', '.', '▁Then']),
-                         ["We're", 'at', 'gate', '42.'])
+        self.assertEqual(words.feed(['▁We', "'", 're', '▁at', '▁gate', '▁4', '2', '.', '▁Then'],
+                                    [0, 0, 0, .1, 0, 0, .8, .9, .2, 0]),
+                         [("We're", .1), ('at', 0), ('gate', 0), ('42.', .9)])
         self.assertEqual(words.open, 'Then')
+
+    def test_a_word_has_the_chance_of_a_pause_after_any_of_its_tokens(self):
+        # The model expected the comma after "rains"; once written, the next word follows it.
+        words = seamless.Words()
+        self.assertEqual(words.feed(['▁it', '▁rains', ',', '▁but'], [0, 0, .8, .03, 0]), [('it', 0), ('rains,', .8)])
+
+    def test_a_pause_mark_written_as_a_word_ends_the_word_before_it(self):
+        words = seamless.Words()
+        self.assertEqual(words.feed(['▁three', '▁apples', '▁,', '▁she'], [0, 0, .8, .1, 0]), [('three', 0), ('apples,', .8)])
+
+    def test_the_open_word_takes_the_newest_chance_after_it(self):
+        words = seamless.Words()
+        self.assertEqual(words.feed(['▁We', '▁bake', '▁bread'], [0, 0, 0, .69]), [('We', 0), ('bake', 0)])
+        # More audio: the model expects less of a pause after "bread" by the time it writes "and".
+        self.assertEqual(words.feed([], [.6]), [])
+        self.assertEqual(words.feed(['▁and'], [.37, .03]), [('bread', .37)])
 
     def test_the_open_word_waits_until_the_model_or_the_phrase_ends_it(self):
         words = seamless.Words()
-        self.assertEqual(words.feed(['▁It', '▁rains']), ['It'])
-        self.assertEqual(words.feed(['.'], end=True), ['rains.'])
-        self.assertEqual(words.feed(['▁Bye'], end=False), [])
-        self.assertEqual(words.feed([], end=True), ['Bye'])
-        self.assertEqual(words.feed([], end=True), [])
+        self.assertEqual(words.feed(['▁It', '▁rains'], [0, .1, .2]), [('It', .1)])
+        self.assertEqual(words.feed(['.'], [.9, 1], end=True), [('rains.', 1)])
+        self.assertEqual(words.feed(['▁Bye'], [0, .5], end=False), [])
+        self.assertEqual(words.feed([], [], end=True), [('Bye', .5)])
+        self.assertEqual(words.feed([], [], end=True), [])
 
     def test_a_lone_word_mark_makes_no_empty_word(self):
         words = seamless.Words()
-        self.assertEqual(words.feed(['▁', '▁', '▁yes', '▁']), ['yes'])
-        self.assertEqual(words.feed(['▁no'], end=True), ['no'])
+        self.assertEqual(words.feed(['▁', '▁', '▁yes', '▁'], [0, 0, 0, .3, 0]), [('yes', .3)])
+        self.assertEqual(words.feed(['▁no'], [0, 1], end=True), [('no', 1)])
+
+    def test_every_token_needs_its_chance(self):
+        with self.assertRaisesRegex(ValueError, '2 tokens need 3 pause chances, not 2'):
+            seamless.Words().feed(['▁a', '▁b'], [0, 0])
 
 
 class FakeModel:
@@ -79,7 +100,7 @@ class FakeModel:
         if self.fail:
             raise self.fail
         self.english_calls.append((len(pcm) // len(FRAME), finished))
-        return [f'word{len(self.english_calls)}'], False
+        return [(f'word{len(self.english_calls)}', .25)], False
 
     def source(self, finished):
         return [] if finished else ['woord']
@@ -124,7 +145,8 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(model.english_calls, [(10, False)])
         self.assertEqual(self.events[0], {'event': 'ready', 'load_s': 1.0, 'gpu_mb': 100, 'step_s': .1})
         step = self.named('step')[0]
-        self.assertEqual((step['n'], step['heard_s'], step['words'], step['end']), (1, .32, ['word1'], False))
+        self.assertEqual((step['n'], step['heard_s'], step['words'], step['pauses'], step['end']),
+                         (1, .32, ['word1'], [.25], False))
 
     def test_audio_that_waited_for_a_slow_step_goes_in_one_step(self):
         model = FakeModel()
@@ -229,12 +251,12 @@ class FakeOut:
     def heard(self, phrase, text, live=True):
         self.calls.append(('heard', text, live))
 
-    def gate(self, phrase, piece):
+    def gate(self, phrase, piece, pauses, ended=False):
         self.calls.append(('gate', piece))
         return (self.waits.pop(0) if self.waits else None), 0.0, 1.0, 1.0
 
-    def queue(self, phrase, text, joined=False, ended=False, last=False, **trace):
-        self.calls.append(('queue', text, last, ended))
+    def queue(self, phrase, text, pauses, joined=False, ended=False, last=False, **trace):
+        self.calls.append(('queue', text, pauses, last, ended))
 
     def finish(self, phrase):
         self.calls.append(('finish',))
@@ -255,7 +277,13 @@ class EngineTests(unittest.TestCase):
         return engine, phrase
 
     def step(self, engine, *words, end=False):
-        engine.event({'event': 'step', 'n': 1, 'heard_s': .32, 'compute_s': .05, 'words': list(words), 'end': end})
+        """A step that writes these (word, chance of a pause after it) pairs."""
+        engine.event({'event': 'step', 'n': 1, 'heard_s': .32, 'compute_s': .05, 'words': [word for word, _ in words],
+                      'pauses': [chance for _, chance in words], 'end': end})
+
+    def done(self, engine, *words):
+        engine.event({'event': 'done', 'n': 1, 'heard_s': .5, 'compute_s': .1, 'words': [word for word, _ in words],
+                      'pauses': [chance for _, chance in words], 'end': False})
 
     def test_the_phrase_goes_to_the_server_as_it_is_heard(self):
         engine, phrase = self.engine(FakeOut())
@@ -274,10 +302,10 @@ class EngineTests(unittest.TestCase):
         out = FakeOut()
         engine, _ = self.engine(out)
         self.step(engine)
-        self.step(engine, 'Good', 'morning')
-        self.step(engine, 'all.', end=True)
-        self.assertEqual(out.calls, [('gate', 'Good morning'), ('queue', 'Good morning', False, False),
-                                     ('gate', 'all.'), ('queue', 'all.', False, True)])
+        self.step(engine, ('Good', 0), ('morning', .2))
+        self.step(engine, ('all.', .9), end=True)
+        self.assertEqual(out.calls, [('gate', 'Good morning'), ('queue', 'Good morning', [0, .2], False, False),
+                                     ('gate', 'all.'), ('queue', 'all.', [.9], False, True)])
         self.assertEqual(len(out.cycle), 3)
         agreed = [fields for event, fields in out.events if event == 'agree']
         self.assertEqual([(a['result'], a['piece'], a['eot']) for a in agreed],
@@ -286,22 +314,22 @@ class EngineTests(unittest.TestCase):
     def test_a_held_piece_grows_and_is_offered_again_on_every_step(self):
         out = FakeOut(waits=['would-run-dry', 'voice-busy', 'voice-busy'])
         engine, _ = self.engine(out)
-        self.step(engine, 'We')
+        self.step(engine, ('We', 0))
         self.step(engine)
-        self.step(engine, 'start', 'now')
+        self.step(engine, ('start', 0), ('now', .7))
         self.step(engine)
         self.assertEqual(out.calls, [('gate', 'We'), ('gate', 'We'), ('gate', 'We start now'), ('gate', 'We start now'),
-                                     ('queue', 'We start now', False, False)])
+                                     ('queue', 'We start now', [0, 0, .7], False, False)])
         results = [fields['result'] for event, fields in out.events if event == 'agree']
         self.assertEqual(results, ['would-run-dry', 'voice-busy', 'voice-busy', 'spoken'])
 
     def test_the_rest_goes_out_as_the_last_piece_when_the_phrase_ends(self):
         out = FakeOut(waits=['voice-busy'])
         engine, _ = self.engine(out)
-        self.step(engine, 'See', 'you')
-        engine.event({'event': 'done', 'n': 1, 'heard_s': .5, 'compute_s': .1, 'words': ['soon.'], 'end': False})
+        self.step(engine, ('See', 0), ('you', .1))
+        self.done(engine, ('soon.', 1))
         engine.event({'event': 'source', 'n': 1, 'words': ['Tot', 'ziens.'], 'final': True})
-        self.assertEqual(out.calls, [('gate', 'See you'), ('queue', 'See you soon.', True, False), ('finish',),
+        self.assertEqual(out.calls, [('gate', 'See you'), ('queue', 'See you soon.', [0, .1, 1], True, False), ('finish',),
                                      ('heard', 'Tot ziens.', False)])
         self.assertEqual(engine.phrases, {})
         self.assertEqual([event for event, _ in out.events], ['step', 'agree', 'closed', 'final', 'source'])
@@ -311,9 +339,15 @@ class EngineTests(unittest.TestCase):
         engine, _ = self.engine(out)
         self.step(engine)
         engine.event({'event': 'source', 'n': 1, 'words': ['eh'], 'final': False})
-        engine.event({'event': 'done', 'n': 1, 'heard_s': .5, 'compute_s': .1, 'words': [], 'end': False})
+        self.done(engine)
         engine.event({'event': 'source', 'n': 1, 'words': [], 'final': True})
         self.assertEqual(out.calls, [('heard', 'eh', True), ('drop',), ('heard', 'eh', False)])
+
+    def test_words_without_their_pause_chances_stop_the_session(self):
+        engine, _ = self.engine(FakeOut())
+        with self.assertRaisesRegex(RuntimeError, 'without their pause chances'):
+            engine.event({'event': 'step', 'n': 1, 'heard_s': .32, 'compute_s': .05, 'words': ['Hi'], 'pauses': [],
+                          'end': False})
 
     def test_an_error_from_the_server_stops_the_session(self):
         engine, _ = self.engine(FakeOut())
@@ -329,7 +363,8 @@ class ContractTests(unittest.TestCase):
 
         class Translate:
             def __call__(self, text, spoken='', context=''):
-                return 'EN ' + text, False
+                english = 'EN ' + text
+                return english, [0.0] * len(english.split()), False
 
             def ends(self, text):
                 return 0.0
@@ -366,7 +401,115 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(out.errors, [])
         self.assertEqual(out.ends(), [('finish',)])
         self.assertIn(('heard', 'een twee drie.', False), out.calls)
-        self.assertEqual([call for call in out.calls if call[0] == 'queue'][-1], ('queue', 'EN een twee drie.', True, False))
+        self.assertEqual([call for call in out.calls if call[0] == 'queue'][-1], ('queue', 'EN een twee drie.', [0.0] * 4, True, False))
+
+    def whisper_engine(self, translate, final):
+        """A whisper engine whose final transcript is final, with the contract's Interpreter."""
+        out = FakeOut()
+        patcher = patch.object(test_translate.engine, 'transcribe_words',
+                               lambda *args: (final, [(word, 1.0) for word in final.split()], 0.0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        engine = test_translate.engine.WhisperEngine(out, translate)
+        engine.start()
+        self.addCleanup(engine.close)
+        return engine, out
+
+    def test_the_translator_decides_what_is_left_at_the_pause(self):
+        asked = []
+
+        class Translate:
+            def __call__(self, text, spoken='', context=''):
+                asked.append(spoken)
+                return ('bakery in this village?', [0.0, 0.0, 0.0, 1.0], False) if spoken else ('Hi.', [1.0], False)
+
+            def ends(self, text):
+                return 0.0
+
+            def context(self):
+                return ''
+
+            def remember(self, text, english):
+                pass
+
+        engine, out = self.whisper_engine(Translate(), 'Waar is de bakker in dit dorp?')
+        phrase = test_translate.worker.Phrase(time.monotonic(), 1)
+        # Whisper reworded the line at the pause, so its Dutch seems already said; the English is not.
+        phrase.agreement = test_translate.engine.Agreement(.5)
+        phrase.agreement.said = 'Waar is de bakker in dit dorp?'.split()
+        phrase.agreement.spoken = 'Where is the'
+        engine.begin(phrase)
+        engine.end(phrase)
+        deadline = time.monotonic() + 3
+        while not out.ends():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        self.assertEqual(asked[-1], 'Where is the')
+        self.assertIn(('queue', 'bakery in this village?', [0.0, 0.0, 0.0, 1.0], True, False), out.calls)
+
+    def test_settled_english_goes_out_when_the_final_transcript_has_no_words(self):
+        asked = []
+
+        class Translate:
+            def __call__(self, text, spoken='', context=''):
+                asked.append(text)
+                return 'Hi.', [1.0], False
+
+            def ends(self, text):
+                return 0.0
+
+            def context(self):
+                return ''
+
+            def remember(self, text, english):
+                pass
+
+        engine, out = self.whisper_engine(Translate(), '...')
+        for spoken, ended in (('Thanks for the coffee', ('finish',)), ('', ('drop',))):
+            out.calls.clear()
+            phrase = test_translate.worker.Phrase(time.monotonic(), 1)
+            phrase.agreement = test_translate.engine.Agreement(.5)
+            phrase.agreement.spoken = spoken
+            engine.begin(phrase)
+            engine.end(phrase)
+            deadline = time.monotonic() + 3
+            while not out.ends():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            self.assertEqual(out.ends(), [ended])
+        # Only the check at start asked the translator; a transcript without words is never translated.
+        self.assertEqual(asked, ['Hallo.'])
+
+    def test_a_draft_keeps_its_closing_mark_only_when_its_sentence_likely_ends(self):
+        so_far = test_translate.engine.so_far
+        self.assertEqual(so_far('We bake.', [0.0, 1.0], .3), ('We bake', [0.0, .3]))
+        self.assertEqual(so_far('We bake.', [0.0, 1.0], .7), ('We bake.', [0.0, .7]))
+        self.assertEqual(so_far('We bake .', [0.0, 0.0, 1.0], .3), ('We bake', [0.0, .3]))
+        self.assertEqual(so_far('', [], .3), ('', []))
+
+    def test_a_sentence_end_counts_only_where_the_speaker_stopped(self):
+        class Translate:
+            def __call__(self, text, spoken='', context=''):
+                return 'Then I have a bike.', [0.0] * 4 + [1.0], False
+
+            def ends(self, text):
+                # "toen heb ik een fiets" is a whole Dutch sentence; "gekocht" may still come.
+                return .8
+
+            def context(self):
+                return ''
+
+            def remember(self, text, english):
+                pass
+
+        engine, out = self.whisper_engine(Translate(), '')
+        for more, spoken in ((True, ''), (False, 'Then I have a bike.')):
+            phrase = test_translate.worker.Phrase(time.monotonic(), 1)
+            engine.begin(phrase)
+            engine.advance(phrase, 'Toen heb ik een fiets', more)
+            self.assertEqual(phrase.agreement.spoken, spoken)
+        decisions = [fields for event, fields in out.events if event == 'agree']
+        self.assertEqual([decision['ends'] for decision in decisions], [0.0, .8])
 
     def test_the_seamless_engine_keeps_to_the_contract(self):
         out = FakeOut()
@@ -376,10 +519,10 @@ class ContractTests(unittest.TestCase):
             phrase = types.SimpleNamespace(number=n, frames=[bytes(1024)], audio_from=0.0)
             engine.begin(phrase)
             engine.end(phrase)
-        for line in ['{"event": "step", "n": 1, "heard_s": 0.32, "compute_s": 0.1, "words": ["Hi"], "end": false}',
-                     '{"event": "done", "n": 1, "heard_s": 0.4, "compute_s": 0.1, "words": [], "end": false}',
+        for line in ['{"event": "step", "n": 1, "heard_s": 0.32, "compute_s": 0.1, "words": ["Hi"], "pauses": [0.2], "end": false}',
+                     '{"event": "done", "n": 1, "heard_s": 0.4, "compute_s": 0.1, "words": [], "pauses": [], "end": false}',
                      '{"event": "source", "n": 1, "words": ["Hoi"], "final": true}',
-                     '{"event": "done", "n": 2, "heard_s": 0.4, "compute_s": 0.1, "words": [], "end": false}',
+                     '{"event": "done", "n": 2, "heard_s": 0.4, "compute_s": 0.1, "words": [], "pauses": [], "end": false}',
                      '{"event": "source", "n": 2, "words": [], "final": true}']:
             engine.event(json.loads(line))
         self.assertEqual(out.ends(), [('finish',), ('drop',)])
@@ -405,6 +548,9 @@ FAKE_SERVER = '''if len(sys.argv) > 1 and sys.argv[1].endswith('/talkey-seamless
     def lines(name):
         path = root/name
         return path.read_text().splitlines() if path.exists() else []
+    def pauses(words):
+        # This model expects a pause exactly after the words it writes a mark after.
+        return [1.0 if word[-1] in '.,;:!?' else 0.0 for word in words]
     for line in sys.stdin:
         message = json.loads(line)
         if message['op'] == 'start':
@@ -417,13 +563,13 @@ FAKE_SERVER = '''if len(sys.argv) > 1 and sys.argv[1].endswith('/talkey-seamless
                 if (root/'seamless-die').exists():
                     sys.exit(1)
                 heard, pending = heard + pending, 0
-                emit(event='step', n=n, heard_s=heard / 32000, compute_s=.01, words=english[:1], end=False)
+                emit(event='step', n=n, heard_s=heard / 32000, compute_s=.01, words=english[:1], pauses=pauses(english[:1]), end=False)
                 english = english[1:]
                 if own:
                     emit(event='source', n=n, words=own[:1], final=False)
                     own = own[1:]
         elif message['op'] == 'end':
-            emit(event='done', n=n, heard_s=(heard + pending) / 32000, compute_s=.01, words=english, end=False)
+            emit(event='done', n=n, heard_s=(heard + pending) / 32000, compute_s=.01, words=english, pauses=pauses(english), end=False)
             emit(event='source', n=n, words=own, final=True)
     sys.exit(0)
 '''
@@ -465,17 +611,17 @@ class SeamlessRuntimeTests(unittest.TestCase):
     def test_english_streams_into_the_microphone_and_the_window(self):
         self.listen()
         self.assertEqual(self.status()['engine'], 'seamless')
-        self.speak('Good morning all of you.', 'Goedemorgen allemaal samen.')
-        # The first words go out while the phrase is still heard.
-        self.wait_for(lambda: self.spoken().startswith(b'Good'))
+        self.speak('Good morning, all of you.', 'Goedemorgen allemaal samen.')
+        # The first words go out while the phrase is still heard, up to where the model expects a pause.
+        self.wait_for(lambda: self.spoken().startswith(b'Good morning,'))
         self.assertEqual(self.status()['state'], 'hearing')
         self.mute.touch()
         self.wait_for(lambda: self.subtitles() and self.subtitles()[-1]['done'])
         self.wait_for(lambda: self.spoken() == b''.join(piece['text'].encode() for piece in self.subtitles()[-1]['pieces']))
         line = self.subtitles()[-1]
         self.assertEqual((line['english'], line['dutch'], line['live']),
-                         ('Good morning all of you.', 'Goedemorgen allemaal samen.', False))
-        self.assertGreater(len(line['pieces']), 1)
+                         ('Good morning, all of you.', 'Goedemorgen allemaal samen.', False))
+        self.assertEqual([piece['text'] for piece in line['pieces']], ['Good morning,', 'all of you.'])
         self.wait_for(lambda: '"event": "spoken"' in json.dumps(self.events()))
         names = [event['event'] for event in self.events()]
         for name in ('speech_start', 'step', 'source', 'agree', 'queue', 'play', 'speech_end', 'closed', 'final'):
@@ -489,7 +635,7 @@ class SeamlessRuntimeTests(unittest.TestCase):
 
     def test_a_server_that_dies_stops_the_session_without_another_engine(self):
         self.listen()
-        self.speak('one two three four five six seven eight', 'een twee drie vier vijf zes zeven acht')
+        self.speak('one, two, three, four, five, six, seven, eight', 'een twee drie vier vijf zes zeven acht')
         self.wait_for(lambda: self.spoken())
         (self.root/'seamless-die').touch()
         self.wait_for(lambda: self.status()['state'] == 'error')

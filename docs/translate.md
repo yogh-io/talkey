@@ -72,12 +72,20 @@ flowchart LR
    usually ready; talkey measures that time during the session. The pace of the
    voice follows the same measurements: a little slower when nothing more is
    coming soon, faster when English is waiting behind it.
-6. **One continuous voice.** Pocket TTS speaks each piece as a continuation of
+6. **Whole clauses.** The voice only stops where the translation itself would
+   pause. For each English word, the translator gives its chance that a comma,
+   a full stop or the end of the text comes next. The voice gets English up to
+   the last word where that chance is more likely than not; the rest waits for
+   more English, or for your pause. So the listeners never hear "I will pick you"
+   on its own while "up" is still coming. A long sentence without a comma is
+   spoken whole after you finish it.
+7. **One continuous voice.** Pocket TTS speaks each piece as a continuation of
    the piece before it, so a sentence spoken in three pieces still sounds like
-   one sentence. While it waits for the rest of a sentence, a soft tick tells
-   the listeners you have not stopped talking. After a piece that may end a
-   sentence, it stays silent.
-7. **At your pause.** The whole phrase is transcribed once more, and whatever is
+   one sentence. As soon as your first words are heard, and until the English
+   starts, a soft tick tells the listeners English is coming. While the voice
+   waits for the rest of a sentence, the tick tells them you have not stopped
+   talking. After a piece that may end a sentence, it stays silent.
+8. **At your pause.** The whole phrase is transcribed once more, and whatever is
    still untranslated is translated and spoken.
 
 The voice is **cloned, not trained**. Pocket TTS is a general English voice model.
@@ -91,8 +99,8 @@ of that recording matters so much (see [Getting your voice right](#getting-your-
 The steps above are the default engine, called `whisper`. There is an optional
 second one, `seamless`: Meta's SeamlessStreaming, a model made to translate
 speech while someone is still talking. It hears you and writes English as it
-goes, about three times a second, and talkey speaks each whole English word with
-the same voice and the same timing. While it translates it needs neither your
+goes, about three times a second, and talkey speaks its English with the same
+voice, the same timing and the same whole clauses. While it translates it needs neither your
 whisper server nor Ollama. The setting `TALKEY_TRANSLATE_ENGINE` picks the
 engine. The translate window shows the one that runs in its bottom-right corner,
 and `talkey translate status` names it.
@@ -449,8 +457,10 @@ This is the default engine; for the Seamless engine, see
 
 - **Delay.** The English usually starts about 3 seconds after you start a
   sentence, often before you finish it. talkey waits until it has some settled
-  English, so the voice rarely stops right after a fragment. It cannot start much
-  earlier without speaking guesses or short fragments.
+  English that ends where the translation would pause, so the voice does not
+  stop in the middle of a clause. A long sentence without a comma starts only
+  when you finish it; soft ticks fill that wait. It cannot start much earlier
+  without speaking guesses or short fragments.
 - **Pauses in the English.** Most sentences flow without a break. When the rest
   of a sentence is not settled yet, the voice waits, usually for less than a
   second and a half, with a soft tick so listeners know you are still talking.
@@ -482,7 +492,7 @@ after changing them.
 | `TALKEY_TRANSLATE_TTS` | `english` | The Pocket TTS model |
 | `TALKEY_TRANSLATE_TEMP` | Pocket's `0.3` | Voice temperature; `0.45` sounded most like the speaker |
 | `TALKEY_TRANSLATE_SPEED` | `0.95` | The usual pace of the voice, without changing its pitch; below 1 is slower. `1` keeps Pocket's own pace. The voice goes down to 0.9 times this when no more English is coming soon, and up to 1.2 times while English waits |
-| `TALKEY_TRANSLATE_TICK` | `1` | Tick softly while the voice waits for the rest of a sentence (not after one that may have ended); `0` stays silent |
+| `TALKEY_TRANSLATE_TICK` | `1` | Tick softly from your first words until the English starts, and while the voice waits for the rest of a sentence (not after one that may have ended); `0` stays silent |
 | `TALKEY_TRANSLATE_SILENCE_MS` | `500` | The pause that ends a phrase |
 | `TALKEY_TRANSLATE_MAX_S` | `15` | The longest phrase; it is cut here even without a pause |
 | `TALKEY_TRANSLATE_MONITOR` | `0` | `1` also plays the English on your own output; use headphones |

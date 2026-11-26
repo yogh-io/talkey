@@ -11,6 +11,8 @@ import subprocess
 import sys
 import time
 
+from speech import PAUSES
+
 # talkey's source languages, as Seamless names them.
 CODES = {'nl': 'nld', 'de': 'deu', 'fr': 'fra', 'es': 'spa', 'it': 'ita', 'pt': 'por'}
 WEIGHTS = ('seamless_streaming_unity.pt', 'seamless_streaming_monotonic_decoder.pt',
@@ -21,24 +23,39 @@ SETUP = 'run: talkey-setup seamless'
 
 
 class Words:
-    """Whole words from subword tokens. A word is complete when the next token starts a new word,
-    when the model's own next token is the end of the text, or when the phrase ends."""
+    """Whole words from subword tokens, each with the model's chance of a pause after it. A word is
+    complete when the next token starts a new word, when the model's own next token is the end of
+    the text, or when the phrase ends. A pause mark is never a word of its own: it ends the word
+    before it, even when the model writes it with a word mark. A pause after any token of a word
+    counts, so a word that ends in a comma has the chance the model gave the comma."""
     MARK = '▁'
 
     def __init__(self):
-        self.open = ''
+        self.open, self.inside, self.after = '', 0.0, 0.0
 
-    def feed(self, tokens, end=False):
+    def feed(self, tokens, pauses, end=False):
+        """Whole (word, chance) pairs. pauses[0] is the newest chance of a pause after the tokens
+        fed before, pauses[k] the chance after the k-th token here."""
+        if (tokens or pauses) and len(pauses) != len(tokens) + 1:
+            raise ValueError(f'{len(tokens)} tokens need {len(tokens) + 1} pause chances, not {len(pauses)}')
         done = []
-        for token in tokens:
-            if token.startswith(self.MARK) and self.open:
-                done.append(self.open)
-                self.open = ''
+        if self.open and pauses:
+            self.after = pauses[0]
+        for token, after in zip(tokens, pauses[1:]):
+            if token.startswith(self.MARK) and self.open and token.lstrip(self.MARK)[:1] not in PAUSES:
+                done.append(self.close())
+            elif self.open:
+                self.inside = max(self.inside, self.after)
             self.open += token.lstrip(self.MARK)
+            self.after = after
         if end and self.open:
-            done.append(self.open)
-            self.open = ''
+            done.append(self.close())
         return done
+
+    def close(self):
+        word = (self.open, max(self.inside, self.after))
+        self.open, self.inside, self.after = '', 0.0, 0.0
+        return word
 
 
 def home():
@@ -73,14 +90,15 @@ def check():
 
 class SeamlessEngine:
     """SeamlessStreaming hears the phrase while it is spoken and writes its English as it goes, in a
-    server process of its own. Each whole English word goes to the voice as soon as the voice's
-    timing lets it; the words of the speaker's own language are the subtitles."""
+    server process of its own. Its whole English words, each with the model's chance of a pause
+    after it, go to the voice as soon as the voice's timing lets them; the words of the speaker's
+    own language are the subtitles."""
 
     def __init__(self, out):
         self.out, self.process, self.closing = out, None, False
-        # Per phrase number: the phrase, the frames sent, the English not yet spoken, whether the
-        # model's next token ended the text, the source words, whether any English went out, and
-        # when the latest step came.
+        # Per phrase number: the phrase, the frames sent, the (word, pause chance) pairs not yet
+        # spoken, whether the model's next token ended the text, the source words, whether any
+        # English went out, and when the latest step came.
         self.phrases = {}
         out.cycle.append(STEP_MS / 1000)
 
@@ -149,12 +167,16 @@ class SeamlessEngine:
             raise RuntimeError(event['message'])
         state = self.phrases[event['n']]
         phrase, words = state['phrase'], event['words']
+        if event['event'] in ('step', 'done'):
+            if len(event['pauses']) != len(words):
+                raise RuntimeError('the Seamless engine gave words without their pause chances')
+            english = [list(pair) for pair in zip(words, event['pauses'])]
         if event['event'] == 'step':
             now = time.monotonic()
             if state['stepped'] is not None:
                 self.out.cycle.append(now - state['stepped'])
             state['stepped'] = now
-            state['pending'] += words
+            state['pending'] += english
             state['end'] = event['end']
             # eot: the model's next token is the end of the text.
             self.out.trace(phrase, 'step', heard_to=phrase.audio_from + event['heard_s'], compute=event['compute_s'],
@@ -162,11 +184,11 @@ class SeamlessEngine:
             if state['pending']:
                 self.offer(state)
         elif event['event'] == 'done':
-            state['pending'] += words
+            state['pending'] += english
             self.out.trace(phrase, 'closed')
             self.out.trace(phrase, 'final', text=' '.join(words), compute=event['compute_s'])
             if state['pending']:
-                self.out.queue(phrase, ' '.join(state['pending']), last=True)
+                self.out.queue(phrase, *self.take(state), last=True)
                 state['queued'] = True
             (self.out.finish if state['queued'] else self.out.drop)(phrase)
         elif event['event'] == 'source':
@@ -178,10 +200,17 @@ class SeamlessEngine:
 
     def offer(self, state):
         """The English not yet spoken goes to the voice, or waits while the voice says it should."""
-        phrase, text = state['phrase'], ' '.join(state['pending'])
-        wait, voice_left, cover, refill = self.out.gate(phrase, text)
+        phrase, text = state['phrase'], ' '.join(word for word, _ in state['pending'])
+        wait, voice_left, cover, refill = self.out.gate(phrase, text, [chance for _, chance in state['pending']],
+                                                        state['end'])
         self.out.trace(phrase, 'agree', result=wait or 'spoken', piece=text, voice_left=round(voice_left, 3),
                        eot=state['end'])
         if wait is None:
-            state['pending'], state['queued'] = [], True
-            self.out.queue(phrase, text, ended=state['end'], cover=round(cover, 3), refill=round(refill, 3))
+            state['queued'] = True
+            self.out.queue(phrase, *self.take(state), ended=state['end'], cover=round(cover, 3), refill=round(refill, 3))
+
+    @staticmethod
+    def take(state):
+        """The pending English as text and the pause chance of each word; nothing is pending after."""
+        words, state['pending'] = state['pending'], []
+        return ' '.join(word for word, _ in words), [chance for _, chance in words]

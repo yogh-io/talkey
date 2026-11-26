@@ -178,25 +178,42 @@ is not translated again. `Agreement`
 decides which English is settled: the words the draft shares from its start
 with the latest draft made from less of the same Dutch. English is also
 settled when the model, asked through `/api/generate` as a raw
-language model for one token, gives at least 0.2 to a
-sentence end after the Dutch so far: end of text, a new line, or a token that
+language model for one token, gives at least 0.5 (`PAUSE_P` in `lib/speech.py`,
+the same as for any pause) to a sentence end after the Dutch so far: end of text, a new line, or a token that
 starts with `.`, `?` or `!`. Such a whole draft stays settled while later
-previews keep its Dutch. The worker then decides from times it measures during
+previews keep its Dutch. The chat request also asks for token probabilities
+(`logprobs`, top 20): each English word gets the model's chance that the token
+after any of its tokens is a pause, that is end of text, a new line, or a token
+that starts with one of `PAUSES` in `lib/speech.py` (`. , ; : ! ? …`). The
+draft's last word gets the sentence-end chance instead, since the draft ends
+only because the Dutch so far does (zero when whisper heard words after the
+trusted ones: the speaker went on), and the full stop the model closes its reply
+with is dropped while that chance is under 0.5. Settled English keeps its words' chances.
+The worker then decides from times it measures during
 the session: settled English waits while the voice has more audio left than its
 mean time to first audio plus the mean time between the engine's looks at the
 phrase, previews here (`voice-busy`),
 and it waits while the audio in hand, at the slowest pace, would not last half
 the mean time from one piece being handed over to the next being settled
-(`would-run-dry`). The voice asks for a
+(`would-run-dry`); the audio in hand is the English that can go to the voice
+with this piece, up to the last likely pause.
+The voice asks for a
 pace before each chunk; `lib/stretch.py` moves its nominal input place on by
 the speed of each window, so the pace can change mid-piece. It is
 1.2 times `TALKEY_TRANSLATE_SPEED` while pieces wait behind the one being said, or
 the next phrase has begun; otherwise slower, down to 0.9 times, in proportion to
-the English in hand against that usual wait. A tick fills a wait only after a
-piece that did not end a sentence. When the model carries on inside the last spoken word, as `'ll` after `I`,
-the piece is joined to it without a space, in the text and in the voice. At
-the pause a recognition thread transcribes the whole phrase and translates the
-rest. Both hold the phrase's lock, so the final step waits for a running
+the English in hand against that usual wait. English the engine queues goes to
+the voice up to the last word whose pause chance is at least 0.5 (`PAUSE_P`),
+or all of it when the engine says its text ends there, at the last piece, or
+at `finish`; the rest waits in the phrase's `held` words for more, and is
+thrown away by `drop`. Once a phrase has words in the speaker's language and
+none of its English is said, a tick fills the wait; after that, a tick fills a
+wait only after a piece that did not end a sentence. When the model carries on
+inside the last spoken word, as `'ll` after `I`, the piece is joined to it
+without a space, in the text and in the voice. At
+the pause a recognition thread transcribes the whole phrase and asks the model
+to continue the English already spoken; the model returns nothing when nothing
+is left. Both hold the phrase's lock, so the final step waits for a running
 preview. A speech thread takes phrases in the order they began and streams
 their pieces through Pocket TTS into `pacat`; a piece after the first is
 generated with the previous piece's text and frames forced in front, and a
@@ -209,7 +226,8 @@ and the trace. `TALKEY_TRANSLATE_ENGINE` picks the engine from the worker's
 engine's `begin`, `hear` (each frame) and `end` (the pause) with the phrase,
 whose `frames` hold its audio so far. The engine answers through `heard` (the
 text in the speaker's language), `gate` (whether a piece goes to the voice now,
-or why it waits), `queue` (speak it) and exactly one of `finish` or `drop` per
+or why it waits), `queue` (speak it, with each word's chance of a pause after
+it) and exactly one of `finish` or `drop` per
 phrase, and may use `cycle`, `trace` and `guard`; nothing else of the
 Interpreter. `start` loads the engine while the voice loads, so `ready` comes
 after both; `close` stops it. `tests/test_seamless.py` drives both engines
@@ -220,8 +238,9 @@ against a stand-in that has only these members.
 talks JSON lines with it. To the server: `start`, `audio` (base64 16 kHz s16le,
 the preroll in the first) and `end`, each with the phrase number. From it:
 `ready` (load time, GPU memory held, the time of a full-length step); per model
-step `step` (`heard_s`, `compute_s`, the new whole English words, and `end`:
-whether the model's next token is end of text), then `source` (new words in the
+step `step` (`heard_s`, `compute_s`, the new whole English words, `pauses`:
+the model's chance of a pause after each, and `end`: whether the model's next
+token is end of text), then `source` (new words in the
 speaker's language); at the pause `done` with the rest of the English and a
 last `source`; `error` with a one-line reason, after which it exits. It steps
 once 320 ms of audio waits, with all the audio that waits, so a slow step never
@@ -241,9 +260,12 @@ worker frees the GPU. A stop while the engine loads closes it before the worker
 waits for `start`, so the server has gone before the worker exits.
 
 The decoders give SentencePiece tokens. A token that starts with `▁` begins a
-word, any other continues the open word. `Words` releases a word when the next
-one begins, when the model's next token is end of text, or at the pause; no
-word lists or punctuation rules. On every `step` the engine offers the English
+word, any other continues the open word, and so does a pause mark written with
+`▁`. `Words` releases a word when the next one begins, when the model's next
+token is end of text, or at the pause. At every token the English decoder also
+gives the probability its next token is end of text or starts with a pause mark;
+a word's chance of a pause is the highest after any of its tokens, and the open
+word's last chance is updated each step as the model hears more. On every `step` the engine offers the English
 not yet spoken to `gate`, so a held piece grows; at `done` the rest is the last
 piece, or the phrase is dropped when it had no English at all. A piece that the
 model ends with end of text counts as a sentence end, so no tick follows it. A
@@ -274,8 +296,9 @@ logged.
 
 With `TALKEY_TRANSLATE_TRACE=1` the worker appends every step of each phrase to
 `trace.jsonl` in the run directory: speech start and end, each preview and
-draft with its latency, each `Agreement` decision and its reason, pieces queued,
-the voice's first audio and the play schedule, and ticks. Times are seconds
+draft with its latency and each word's pause chance, each `Agreement` decision
+and its reason, pieces queued with the English still `held` for a pause, the
+voice's first audio and the play schedule, and ticks. Times are seconds
 since the phrase's first word on the audio clock: capture frame k maps to the
 earliest monotonic time it could have arrived, so a busy main loop does not
 shift them. The Seamless engine writes `step` (`heard_to`, `compute`, `text`,

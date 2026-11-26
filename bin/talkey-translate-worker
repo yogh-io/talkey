@@ -3,7 +3,8 @@
 
 Capture, Silero VAD and endpoints match auto mode. An engine turns each phrase into English
 while it is spoken: whisper and TranslateGemma (lib/whisper_engine.py, the default) or
-SeamlessStreaming (lib/seamless.py). Phrases are spoken in order, each as one continuous utterance.
+SeamlessStreaming (lib/seamless.py). Phrases are spoken in order, each as one continuous utterance,
+in pieces that end where the translator expects a pause.
 """
 import argparse
 from collections import deque
@@ -14,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import statistics
 import subprocess
@@ -29,10 +31,11 @@ for data in (Path(os.environ.get('TALKEY_DATA_DIR', '/nonexistent')),
         DATA_DIR = data
         break
 from seamless import SeamlessEngine
+from speech import PAUSE_P
 from vad import FRAME_BYTES, FRAME_MS, Endpoint, Silero, setting
 from whisper_engine import WhisperEngine
 
-# While a phrase waits for its next piece, a tick after this much quiet, then every so often.
+# While English is on its way, a tick after this much quiet, then every so often.
 TICK_AFTER_S = 0.3
 TICK_EVERY_S = 0.5
 # Phrases the HUD can scroll back through.
@@ -146,6 +149,10 @@ class Phrase:
         self.heard = deque(maxlen=2)
         self.drafted = None
         self.english = ''
+        # English the engine gave that waits for a pause: [word, the translator's chance of a pause
+        # after it], and whether its first word carries on inside the last word given to the voice.
+        self.held = []
+        self.held_joined = False
         # (piece, last piece of the phrase, joins the last word, ends a sentence) to speak, then None.
         self.segments = queue.Queue()
         # Pieces queued and not yet taken by the voice; when the last piece was handed over and
@@ -331,17 +338,50 @@ class Interpreter:
                     marker.unlink(missing_ok=True)
                 self.showing = showing
 
-    def queue(self, phrase, text, joined=False, ended=False, last=False, **trace):
-        """Hand a piece of English to the voice; joined carries on inside the last word."""
-        piece = {'text': text, 'start': None, 'end': None}
+    def queue(self, phrase, text, pauses, joined=False, ended=False, last=False, **trace):
+        """Take English from the engine, with the translator's chance of a pause after each word.
+        joined carries on inside the last word; ended: the translator ends its text there.
+
+        The voice gets it up to the last word after which a pause is likely, or all of it when the
+        text or the phrase ends. The rest waits for more, so the voice does not stop inside a clause.
+        """
+        words = text.split(' ')
+        if len(words) != len(pauses):
+            raise ValueError(f'{len(words)} words of English came with {len(pauses)} pause chances')
         phrase.english = phrase.english + text if joined else f'{phrase.english} {text}'.strip()
-        self.trace(phrase, 'queue', text=text, last=last, **trace)
+        new = [[word, chance] for word, chance in zip(words, pauses)]
+        if not phrase.held:
+            phrase.held_joined = joined
+        elif joined:
+            word, chance = new.pop(0)
+            phrase.held[-1] = [phrase.held[-1][0] + word, chance]
+        phrase.held += new
+        whole = ended or last
+        cut = self.cut(phrase.held, whole)
+        self.trace(phrase, 'queue', text=text, last=last, held=' '.join(word for word, _ in phrase.held[cut:]), **trace)
+        self.release(phrase, cut, last, whole)
+
+    @staticmethod
+    def cut(words, ended):
+        """How many [word, pause chance] words may go to the voice: up to the last likely pause, or
+        all of them when the text ends there."""
+        if ended:
+            return len(words)
+        return max((i + 1 for i, (_, chance) in enumerate(words) if chance >= PAUSE_P), default=0)
+
+    def release(self, phrase, cut, last=False, ended=False):
+        """Publish the phrase's English, and hand its first cut held words to the voice as one piece."""
+        words, phrase.held = phrase.held[:cut], phrase.held[cut:]
+        piece = {'text': ' '.join(word for word, _ in words), 'start': None, 'end': None}
         with self.lock:
-            phrase.shown['pieces'].append(piece)
             phrase.shown['english'] = phrase.english
-            phrase.waiting += 1
+            if words:
+                phrase.shown['pieces'].append(piece)
+                phrase.waiting += 1
             self.show()
-        phrase.segments.put((piece, last, joined, ended or last))
+        if words:
+            phrase.segments.put((piece, last, phrase.held_joined, ended))
+            phrase.held_joined = False
 
     def on_air(self, piece, **times):
         """Publish when a piece starts and stops playing, in Unix time so the HUD can compare it to its clock."""
@@ -356,17 +396,21 @@ class Interpreter:
             phrase.shown.update(dutch=text, live=live)
             self.show()
 
-    def gate(self, phrase, piece):
+    def gate(self, phrase, piece, pauses, ended=False):
         """Why settled English waits for the voice, or None when it goes now; with the voice's audio
-        left, the English in hand with this piece, and the usual wait for the next piece."""
+        left, the English in hand with this piece, and the usual wait for the next piece. pauses
+        and ended are as for queue."""
         now = time.monotonic()
         voice_left, cover, wait = self.voice_end - now, 0.0, None
         if piece:
             if phrase.committed_at is not None:
                 self.refill.append(now - phrase.committed_at)
                 phrase.committed_at = None
-            # Seconds of English in hand with this piece, if the voice slows to its slowest pace.
-            cover = max(0.0, voice_left) + self.voice.seconds(piece) / self.speed_min
+            # Seconds of English in hand if the voice slows to its slowest pace: what this piece lets
+            # go to the voice, with what waits for a pause before it.
+            words = phrase.held + [[word, chance] for word, chance in zip(piece.split(' '), pauses)]
+            ready = ' '.join(word for word, _ in words[:self.cut(words, ended)])
+            cover = max(0.0, voice_left) + self.voice.seconds(ready) / self.speed_min
             if voice_left > statistics.fmean(self.first_audio) + statistics.fmean(self.cycle):
                 # Later is better while the voice has enough: more of the English is settled by then.
                 wait = 'voice-busy'
@@ -378,7 +422,8 @@ class Interpreter:
         return wait, voice_left, cover, statistics.fmean(self.refill)
 
     def finish(self, phrase):
-        """No more English for this phrase."""
+        """No more English for this phrase: what waits for a pause goes to the voice now."""
+        self.release(phrase, len(phrase.held), last=True, ended=True)
         with self.lock:
             phrase.shown['done'] = True
             self.show()
@@ -386,6 +431,7 @@ class Interpreter:
 
     def drop(self, phrase):
         """Nothing was said: the phrase leaves the subtitles."""
+        phrase.held = []
         with self.lock:
             kept = [shown for shown in self.subtitles if shown is not phrase.shown]
             self.subtitles.clear()
@@ -453,7 +499,7 @@ class Interpreter:
                 try:
                     item = phrase.segments.get(timeout=.05)
                 except queue.Empty:
-                    if pieces and (ticked := self.tick(record)) is not None:
+                    if (ticked := self.tick(phrase, pieces, record)) is not None:
                         self.trace(phrase, 'tick', start=ticked)
                     continue
                 if item is None:
@@ -517,14 +563,17 @@ class Interpreter:
             return self.speed
         return min(self.speed, max(self.speed_min, self.speed * cover / statistics.fmean(self.refill)))
 
-    def tick(self, record):
-        """Inside a sentence, tick softly while the voice waits, so listeners know the speaker has not stopped.
+    def tick(self, phrase, said, record):
+        """Tick softly while English is on its way, so listeners know the speaker is talking: once
+        words of the phrase are heard and none of its English is said, and inside a sentence while
+        the voice waits for the rest. After a piece that may end a sentence, silence is natural.
 
         The tick is not English, so it does not move voice_end: the pieces still go out as
-        soon as the voice needs them. After a piece that may end a sentence, silence is natural.
+        soon as the voice needs them.
         """
         now = time.monotonic()
-        if self.tick_sound and not self.ended and now >= max(self.voice_end + TICK_AFTER_S, self.next_tick):
+        coming = not self.ended if said else re.search(r'\w', phrase.shown['dutch'])
+        if self.tick_sound and coming and now >= max(self.voice_end + TICK_AFTER_S, self.next_tick):
             self.next_tick = now + TICK_EVERY_S
             return self.send(self.tick_sound, record)
         return None

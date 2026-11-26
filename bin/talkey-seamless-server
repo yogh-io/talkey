@@ -3,7 +3,8 @@
 
 The translate worker starts it and talks JSON lines. In: start, audio and end of each phrase.
 Out: ready once the model is loaded and warmed up; then, each time it has heard about a third of a
-second more, the new whole English words, followed by the words in the speaker's own language.
+second more, the new whole English words with the model's chance of a pause after each, followed
+by the words in the speaker's own language.
 It runs offline: the weights are read from TALKEY_SEAMLESS_HOME/models, never downloaded.
 """
 import argparse
@@ -29,6 +30,7 @@ for data in (Path(os.environ.get('TALKEY_DATA_DIR', '/nonexistent')),
         sys.path.append(str(data / 'lib'))
         break
 from seamless import CODES, STEP_MS, WEIGHTS, Words, home
+from speech import PAUSES
 
 STEP_BYTES = 16000 * 2 * STEP_MS // 1000
 
@@ -82,12 +84,17 @@ class Model:
         Model.memory = torch.cuda.mem_get_info()
 
         class Decoder(MMASpeechToTextDecoderAgent):
-            """Also remembers whether the model's latest next token was the end of the text."""
+            """Also remembers whether the model's latest next token was the end of the text, and at
+            each token its chance that the next one is a pause: a mark that ends a clause or a
+            sentence, or the end of the text."""
             ended = False
+            marks = None
 
             def run_decoder(self, states, pred_indices):
                 index, prob, out = super().run_decoder(states, pred_indices)
                 self.ended = index == self.eos_idx
+                chances = torch.softmax(self.model.project(out)[0, -1].float(), -1)
+                self.pauses.append(chances[self.marks].sum().item())
                 return index, prob, out
 
         class Options:
@@ -111,6 +118,11 @@ class Model:
         self.agents = (OnlineFeatureExtractorAgent.from_args(args, **models),
                        OfflineWav2VecBertEncoderAgent.from_args(args, **models),
                        Decoder.from_args(args, **models), Decoder.from_args(own, **models))
+        english = self.agents[2]
+        vocabulary = english.text_tokenizer
+        marks = [i for i in range(vocabulary.vocab_info.size)
+                 if vocabulary.model.index_to_token(i).lstrip(Words.MARK)[:1] in PAUSES]
+        Decoder.marks = torch.tensor(marks + [english.eos_idx], device=english.device)
         self.load_s = time.monotonic() - started
         # A phrase of TALKEY_TRANSLATE_MAX_S reserves nearly all the memory a phrase needs, and warms the kernels.
         began = time.monotonic()
@@ -132,8 +144,8 @@ class Model:
         self.encoded = None
 
     def english(self, pcm, finished):
-        """The new whole English words for more audio of the phrase, and whether the model's next
-        token is the end of the text."""
+        """The new whole English words for more audio of the phrase, each with the model's chance
+        of a pause after it, and whether the model's next token is the end of the text."""
         feature, encoder, decoder, _ = self.agents
         samples = (self.numpy.frombuffer(pcm, self.numpy.int16) / 32768).astype(self.numpy.float32)
         segment = self.speech(content=samples.tolist(), sample_rate=16000, finished=finished, tgt_lang='eng')
@@ -153,14 +165,15 @@ class Model:
             return []
         encoded = copy.copy(self.encoded)
         encoded.tgt_lang = self.language
-        return self.decode(self.agents[3], self.states[3], encoded, self.words[1], finished)[0]
+        return [word for word, _ in self.decode(self.agents[3], self.states[3], encoded, self.words[1], finished)[0]]
 
     @staticmethod
     def decode(decoder, states, encoded, words, finished):
-        decoder.ended = False
+        decoder.ended, decoder.pauses = False, []
         out = decoder.pushpop(encoded, states)
         tokens = [token for token in (out.content or '').split(' ') if token] if not out.is_empty else []
-        return words.feed(tokens, finished or decoder.ended), decoder.ended and not finished
+        # A repeat the model takes back leaves fewer tokens than it made; their chances still hold.
+        return words.feed(tokens, decoder.pauses[:len(tokens) + 1], finished or decoder.ended), decoder.ended and not finished
 
 
 def reason(error):
@@ -192,10 +205,11 @@ def serve(load, lines, emit):
         def step(finished):
             nonlocal pending, heard
             began, heard = time.monotonic(), heard + len(pending) / 32000
-            words, end = model.english(bytes(pending), finished)
+            english, end = model.english(bytes(pending), finished)
             pending = bytearray()
             emit({'event': 'done' if finished else 'step', 'n': n, 'heard_s': round(heard, 3),
-                  'compute_s': round(time.monotonic() - began, 3), 'words': words, 'end': end})
+                  'compute_s': round(time.monotonic() - began, 3), 'words': [word for word, _ in english],
+                  'pauses': [round(chance, 3) for _, chance in english], 'end': end})
             words = model.source(finished)
             if words or finished:
                 emit({'event': 'source', 'n': n, 'words': words, 'final': finished})

@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -68,28 +69,34 @@ class PhrasesTests(unittest.TestCase):
         self.assertEqual(phrases.update(False), 'end')
 
 
+def offer(agreement, words, english, ends=0.0, joined=False):
+    """A draft from a model that expects a pause exactly after the words it writes a mark after."""
+    return agreement.offer(words, english, [1.0 if word[-1] in '.,;:!?' else 0.0 for word in english.split()],
+                           ends, joined)
+
+
 class AgreementTests(unittest.TestCase):
     def test_a_guessed_verb_is_never_spoken(self):
         agreement = engine.Agreement()
-        self.assertIsNone(agreement.offer('We moeten volgende week de release'.split(),
+        self.assertIsNone(offer(agreement, 'We moeten volgende week de release'.split(),
                                           'We need to release it next week'))
         self.assertEqual(agreement.decision['result'], 'first-draft')
         # "uitstellen" (postpone) changed the earlier draft after "We need to", so "release" was a guess.
-        self.assertEqual(agreement.offer('We moeten volgende week de release nog even uitstellen'.split(),
+        self.assertEqual(offer(agreement, 'We moeten volgende week de release nog even uitstellen'.split(),
                                          'We need to postpone the release for another week'), 'We need to')
-        self.assertEqual(agreement.commit(), ('We need to', False, False))
+        self.assertEqual(agreement.commit(), ('We need to', [0.0, 0.0, 0.0], False, False))
         self.assertEqual(agreement.spoken, 'We need to')
 
     def test_a_stable_head_is_settled_although_the_tail_changed(self):
         agreement = engine.Agreement()
-        agreement.offer('Morgen ga ik'.split(), 'Tomorrow I will')
-        self.assertEqual(agreement.offer('Morgen ga ik even'.split(), "Tomorrow I'll just"), 'Tomorrow')
+        offer(agreement, 'Morgen ga ik'.split(), 'Tomorrow I will')
+        self.assertEqual(offer(agreement, 'Morgen ga ik even'.split(), "Tomorrow I'll just"), 'Tomorrow')
         self.assertEqual(agreement.decision, {'result': 'settled', 'piece': 'Tomorrow'})
 
     def test_settled_english_is_spoken_as_the_later_draft_writes_it(self):
         agreement = engine.Agreement()
-        self.assertIsNone(agreement.offer(['Hallo', 'allemaal'], 'Hello everyone'))
-        self.assertEqual(agreement.offer('Hallo allemaal ik deel'.split(), 'Hello everyone, I am sharing'),
+        self.assertIsNone(offer(agreement, ['Hallo', 'allemaal'], 'Hello everyone'))
+        self.assertEqual(offer(agreement, 'Hallo allemaal ik deel'.split(), 'Hello everyone, I am sharing'),
                          'Hello everyone,')
         agreement.commit()
         self.assertEqual(agreement.said, ['Hallo', 'allemaal'])
@@ -98,36 +105,36 @@ class AgreementTests(unittest.TestCase):
 
     def test_nothing_is_settled_when_more_dutch_changes_the_first_word(self):
         agreement = engine.Agreement()
-        agreement.offer(['Hallo', 'allemaal'], 'Hello everyone')
-        self.assertIsNone(agreement.offer('Hallo allemaal ik deel'.split(), 'Hi all, I am sharing'))
+        offer(agreement, ['Hallo', 'allemaal'], 'Hello everyone')
+        self.assertIsNone(offer(agreement, 'Hallo allemaal ik deel'.split(), 'Hi all, I am sharing'))
         self.assertEqual(agreement.decision['result'], 'no-agreement')
-        self.assertIsNone(agreement.offer('Dag allemaal ik deel'.split(), 'Bye all, I am sharing'))
+        self.assertIsNone(offer(agreement, 'Dag allemaal ik deel'.split(), 'Bye all, I am sharing'))
         self.assertEqual(agreement.decision['result'], 'dutch-changed')
 
     def test_a_later_piece_continues_the_spoken_english(self):
         agreement = engine.Agreement()
-        agreement.offer(['Hallo', 'allemaal'], 'Hello everyone')
-        agreement.offer('Hallo allemaal ik deel'.split(), 'Hello everyone, I am sharing')
+        offer(agreement, ['Hallo', 'allemaal'], 'Hello everyone')
+        offer(agreement, 'Hallo allemaal ik deel'.split(), 'Hello everyone, I am sharing')
         agreement.commit()
         heard = 'Hallo allemaal ik deel even mijn scherm'.split()
-        self.assertIsNone(agreement.offer(heard, 'I am sharing my screen'))
-        self.assertEqual(agreement.offer(heard + ['en', 'dan'], 'I am sharing my screen, and then'),
+        self.assertIsNone(offer(agreement, heard, 'I am sharing my screen'))
+        self.assertEqual(offer(agreement, heard + ['en', 'dan'], 'I am sharing my screen, and then'),
                          'I am sharing my screen,')
 
     def test_a_draft_that_carries_on_inside_the_last_word_joins_it(self):
         agreement = engine.Agreement()
-        agreement.offer('Morgen ga ik'.split(), 'Tomorrow I')
-        agreement.offer('Morgen ga ik even'.split(), 'Tomorrow I will')
+        offer(agreement, 'Morgen ga ik'.split(), 'Tomorrow I')
+        offer(agreement, 'Morgen ga ik even'.split(), 'Tomorrow I will')
         agreement.commit()
         self.assertEqual(agreement.spoken, 'Tomorrow I')
-        agreement.offer('Morgen ga ik even bellen'.split(), "'ll just", joined=True)
-        self.assertEqual(agreement.offer('Morgen ga ik even bellen met'.split(), "'ll just call", joined=True), "'ll just")
-        self.assertEqual(agreement.commit(), ("'ll just", True, False))
+        offer(agreement, 'Morgen ga ik even bellen'.split(), "'ll just", joined=True)
+        self.assertEqual(offer(agreement, 'Morgen ga ik even bellen met'.split(), "'ll just call", joined=True), "'ll just")
+        self.assertEqual(agreement.commit(), ("'ll just", [0.0, 0.0], True, False))
         self.assertEqual(agreement.spoken, "Tomorrow I'll just")
 
     def test_a_sentence_the_model_says_may_end_is_spoken_without_more_dutch(self):
         agreement = engine.Agreement(.2)
-        self.assertEqual(agreement.offer('Ik deel even mijn scherm.'.split(), 'I am sharing my screen.', .6),
+        self.assertEqual(offer(agreement, 'Ik deel even mijn scherm.'.split(), 'I am sharing my screen.', .6),
                          'I am sharing my screen.')
         agreement.commit()
         self.assertEqual(agreement.decision['via'], 'end')
@@ -135,23 +142,33 @@ class AgreementTests(unittest.TestCase):
 
     def test_an_open_clause_waits_for_more_dutch(self):
         agreement = engine.Agreement(.2)
-        self.assertIsNone(agreement.offer('Ik heb gisteren met de klant'.split(), 'Yesterday I spoke with the client', .01))
+        self.assertIsNone(offer(agreement, 'Ik heb gisteren met de klant'.split(), 'Yesterday I spoke with the client', .01))
         self.assertEqual(agreement.decision['result'], 'first-draft')
 
     def test_a_whole_sentence_stays_settled_while_its_dutch_stays(self):
         agreement = engine.Agreement(.2)
         heard = 'Ik deel even mijn scherm.'.split()
-        self.assertEqual(agreement.offer(heard, 'I am sharing my screen.', .6), 'I am sharing my screen.')
+        self.assertEqual(offer(agreement, heard, 'I am sharing my screen.', .6), 'I am sharing my screen.')
         # The next sentence makes the model reword the first one; the whole draft still stands.
-        self.assertEqual(agreement.offer(heard + ['Dan', 'zie'], 'I am showing my screen. Then', .01),
+        self.assertEqual(offer(agreement, heard + ['Dan', 'zie'], 'I am showing my screen. Then', .01),
                          'I am sharing my screen.')
         self.assertEqual(agreement.settled[-1], 'end')
 
     def test_a_whole_sentence_is_dropped_when_its_dutch_changes(self):
         agreement = engine.Agreement(.2)
-        agreement.offer('Ik deel even mijn scherm.'.split(), 'I am sharing my screen.', .6)
-        self.assertIsNone(agreement.offer('Ik deel even mijn schermen'.split(), 'I am sharing my screens', .01))
+        offer(agreement, 'Ik deel even mijn scherm.'.split(), 'I am sharing my screen.', .6)
+        self.assertIsNone(offer(agreement, 'Ik deel even mijn schermen'.split(), 'I am sharing my screens', .01))
         self.assertIsNone(agreement.whole)
+
+    def test_settled_english_keeps_the_later_draft_s_pause_chances(self):
+        agreement = engine.Agreement()
+        agreement.offer(['Wij', 'bakken'], 'We bake', [0.0, .9])
+        self.assertEqual(agreement.offer('Wij bakken brood'.split(), 'We bake bread', [0.0, .02, .7]), 'We bake')
+        self.assertEqual(agreement.commit(), ('We bake', [0.0, .02], False, False))
+
+    def test_a_draft_needs_a_pause_chance_for_each_word(self):
+        with self.assertRaisesRegex(ValueError, 'a draft of 2 words came with 1 pause chances'):
+            engine.Agreement().offer(['Wij', 'bakken'], 'We bake', [0.0])
 
 
 class SettledTests(unittest.TestCase):
@@ -219,8 +236,8 @@ class OnAirTests(unittest.TestCase):
             interpreter.mark(1)
             threading.Thread(target=interpreter.speak, daemon=True).start()
             before = time.time()
-            interpreter.queue(phrase, 'Hello there,')
-            interpreter.queue(phrase, 'how are you?', last=True)
+            interpreter.queue(phrase, 'Hello there,', [0.0, .9])
+            interpreter.queue(phrase, 'how are you?', [0.0, 0.0, 1.0], last=True)
             phrase.segments.put(None)
 
             def pieces():
@@ -248,21 +265,62 @@ class OnAirTests(unittest.TestCase):
 
 
 class QueueTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='talkey-queue-')
+        self.addCleanup(tmp.cleanup)
+        state, run = Path(tmp.name)/'state', Path(tmp.name)/'run'
+        state.mkdir(); run.mkdir()
+        env = {'TALKEY_TRANSLATE_RUN': str(run), 'TALKEY_STATE_DIR': str(state)}
+        os.environ.update(env)
+        self.addCleanup(lambda: [os.environ.pop(name) for name in env])
+        self.interpreter = worker.Interpreter(None, None, None)
+        self.phrase = worker.Phrase(time.monotonic(), 1)
+        self.interpreter.subtitles.append(self.phrase.shown)
+        self.queue = lambda *args, **options: self.interpreter.queue(self.phrase, *args, **options)
+
+    def pieces(self):
+        """What the voice got so far: (text, last of the phrase, joins the last word, ends a sentence), then None."""
+        got = []
+        while not self.phrase.segments.empty():
+            item = self.phrase.segments.get()
+            got.append(item and (item[0]['text'], *item[1:]))
+        return got
+
+    def test_english_goes_to_the_voice_up_to_the_last_likely_pause(self):
+        self.queue('We bake', [0.0, .02])
+        self.assertEqual(self.pieces(), [])
+        self.queue('bread, and we', [.7, 0.0, .1])
+        self.assertEqual(self.pieces(), [('We bake bread,', False, False, False)])
+        self.assertEqual(self.phrase.held, [['and', 0.0], ['we', .1]])
+        self.assertEqual(self.phrase.shown['english'], 'We bake bread, and we')
+        self.assertEqual([piece['text'] for piece in self.phrase.shown['pieces']], ['We bake bread,'])
+
+    def test_the_end_of_the_text_or_of_the_phrase_lets_it_all_go(self):
+        self.queue('See you', [0.0, .1])
+        self.queue('soon.', [.4], ended=True)
+        self.assertEqual(self.pieces(), [('See you soon.', False, False, True)])
+        self.queue('Bye', [.3])
+        self.interpreter.finish(self.phrase)
+        self.assertEqual(self.pieces(), [('Bye', True, False, True), None])
+
     def test_a_piece_that_carries_on_inside_a_word_is_joined_to_it(self):
-        with tempfile.TemporaryDirectory(prefix='talkey-queue-') as tmp:
-            state, run = Path(tmp)/'state', Path(tmp)/'run'
-            state.mkdir(); run.mkdir()
-            env = {'TALKEY_TRANSLATE_RUN': str(run), 'TALKEY_STATE_DIR': str(state)}
-            os.environ.update(env)
-            self.addCleanup(lambda: [os.environ.pop(name) for name in env])
-            interpreter = worker.Interpreter(None, None, None)
-            phrase = worker.Phrase(time.monotonic(), 1)
-            interpreter.subtitles.append(phrase.shown)
-            interpreter.queue(phrase, 'Tomorrow I')
-            interpreter.queue(phrase, "'ll call you.", True, last=True)
-            self.assertEqual(phrase.shown['english'], "Tomorrow I'll call you.")
-            self.assertEqual([phrase.segments.get()[1:], phrase.segments.get()[1:]],
-                             [(False, False, False), (True, True, True)])
+        self.queue('Okay, I', [.9, 0.0])
+        self.queue("'ll call you.", [0.0, 0.0, 1.0], True, last=True)
+        self.assertEqual(self.phrase.shown['english'], "Okay, I'll call you.")
+        self.assertEqual(self.pieces(), [('Okay,', False, False, False), ("I'll call you.", True, False, True)])
+        # When the voice has the word already, the piece joins it there.
+        self.queue('Tomorrow I', [0.0, .6])
+        self.queue("'ll call.", [0.0, 1.0], True, last=True)
+        self.assertEqual(self.pieces(), [('Tomorrow I', False, False, False), ("'ll call.", True, True, True)])
+
+    def test_english_needs_a_pause_chance_for_each_word(self):
+        with self.assertRaisesRegex(ValueError, '2 words of English came with 1 pause chances'):
+            self.queue('We bake', [0.0])
+
+    def test_english_that_waits_is_not_spoken_when_the_phrase_is_dropped(self):
+        self.queue('Eh', [0.0])
+        self.interpreter.drop(self.phrase)
+        self.assertEqual((self.pieces(), self.phrase.held), ([None], []))
 
 
 class TimingTests(unittest.TestCase):
@@ -280,7 +338,8 @@ class TimingTests(unittest.TestCase):
                       'Hallo allemaal ik deel': 'Hello everyone, welcome to the meeting, I am sharing'}
 
             def __call__(self, text, spoken='', context=''):
-                return self.drafts[text], False
+                english = self.drafts[text]
+                return english, [1.0 if word[-1] in '.,;:!?' else 0.0 for word in english.split()], False
 
             def ends(self, text):
                 return 0.0
@@ -337,14 +396,38 @@ class TimingTests(unittest.TestCase):
         interpreter = self.interpreter
         interpreter.tick_sound = b'TICK'
         interpreter.ended = True
-        self.assertIsNone(interpreter.tick(None))
+        self.assertIsNone(interpreter.tick(self.phrase, ['Hello.'], None))
         interpreter.ended = False
-        self.assertIsNotNone(interpreter.tick(None))
+        self.assertIsNotNone(interpreter.tick(self.phrase, ['Hello,'], None))
+
+    def test_a_tick_says_english_is_coming_once_words_are_heard(self):
+        interpreter = self.interpreter
+        interpreter.tick_sound = b'TICK'
+        interpreter.ended = True
+        self.assertIsNone(interpreter.tick(self.phrase, [], None))
+        interpreter.heard(self.phrase, 'Ik spreek')
+        self.assertIsNotNone(interpreter.tick(self.phrase, [], None))
+
+    def test_the_english_in_hand_is_what_can_go_to_the_voice(self):
+        speed = self.interpreter.speed_min
+        self.interpreter.queue(self.phrase, 'Well, we', [.9, 0.0])
+        # "Well," went to the voice; "we" waits, and goes only with a later pause.
+        self.assertEqual(self.interpreter.gate(self.phrase, 'bake bread', [0.0, 0.0])[2], 0.0)
+        _, _, cover, _ = self.interpreter.gate(self.phrase, 'bake bread, then', [0.0, .8, 0.0])
+        self.assertAlmostEqual(cover, len('we bake bread,') * .06 / speed)
+        _, _, cover, _ = self.interpreter.gate(self.phrase, 'bake', [0.0], ended=True)
+        self.assertAlmostEqual(cover, len('we bake') * .06 / speed)
+
+
+def certain(reply):
+    """Ollama's token probabilities for a reply the model was sure of, a word or a mark per token."""
+    return [{'token': token, 'logprob': 0.0, 'bytes': list(token.encode()), 'top_logprobs': [{'token': token, 'logprob': 0.0}]}
+            for token in re.findall(r'\s*[^\s.,;:!?…]+|\s*[.,;:!?…]|\s+', reply)]
 
 
 class TranslatorTests(unittest.TestCase):
     def setUp(self):
-        self.requests, self.generated, self.reply = [], [], None
+        self.requests, self.generated, self.reply, self.tokens = [], [], None, None
         self.logprobs = [{'token': '.', 'logprob': -1, 'top_logprobs': [
             {'token': '.', 'logprob': math.log(.4)}, {'token': ' van', 'logprob': math.log(.3)},
             {'token': '?', 'logprob': math.log(.1)}, {'token': '', 'logprob': math.log(.05)},
@@ -360,7 +443,8 @@ class TranslatorTests(unittest.TestCase):
                 else:
                     test.requests.append(body)
                     content = test.reply if test.reply is not None else f' "EN {len(test.requests)}" \n'
-                    reply = json.dumps({'message': {'content': content}}).encode()
+                    tokens = certain(content) if test.tokens is None else test.tokens
+                    reply = json.dumps({'message': {'content': content}, 'logprobs': tokens}).encode()
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(reply)))
                 self.end_headers()
@@ -380,9 +464,9 @@ class TranslatorTests(unittest.TestCase):
 
     def test_recent_phrases_are_context_and_quotes_are_dropped(self):
         translate = engine.Translator()
-        self.assertEqual(translate('warm'), ('EN 1', False))
+        self.assertEqual(translate('warm'), ('EN 1', [0.0, 1.0], False))
         for i in range(2, 6):
-            self.assertEqual(translate(f'nl {i}'), (f'EN {i}', False))
+            self.assertEqual(translate(f'nl {i}'), (f'EN {i}', [0.0, 1.0], False))
             translate.remember(f'nl {i}', f'EN {i}')
         messages = self.requests[-1]['messages']
         prompt = translate.prompt
@@ -407,14 +491,36 @@ class TranslatorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'token probabilities'):
             engine.Translator().ends('Hallo.')
 
+    def test_each_english_word_has_the_model_s_chance_of_a_pause_after_it(self):
+        def place(*choices):
+            token = choices[0][0]
+            return {'token': token, 'logprob': math.log(choices[0][1]), 'bytes': list(token.encode()),
+                    'top_logprobs': [{'token': text, 'logprob': math.log(p)} for text, p in choices]}
+        self.reply = 'We bake bread, and we'
+        self.tokens = [place(('We', 1)), place((' bake', 1)), place((' bread', 1)),
+                       place((',', .6), (' and', .38), ('.', .02)), place((' and', 1)), place((' we', .9), ('.', .1))]
+        english, pauses, _ = engine.Translator()('Wij bakken brood en wij')
+        self.assertEqual(english, 'We bake bread, and we')
+        # The comma's place counts for the word it ends; after the last token the reply ends.
+        for got, expected in zip(pauses, [0.0, 0.0, .62, .1, 1.0]):
+            self.assertAlmostEqual(got, expected)
+        self.assertEqual(len(pauses), 5)
+        self.assertTrue(self.requests[-1]['logprobs'])
+        self.assertEqual(self.requests[-1]['top_logprobs'], 20)
+
+    def test_a_reply_without_token_probabilities_is_an_error(self):
+        self.tokens = []
+        with self.assertRaisesRegex(RuntimeError, 'no token probabilities'):
+            engine.Translator()('Hallo.')
+
     def test_a_reply_that_carries_on_inside_the_last_word_says_so(self):
         translate = engine.Translator()
         self.reply = "'ll show it."
-        self.assertEqual(translate('Ik zal het laten zien.', spoken='I'), ("'ll show it.", True))
+        self.assertEqual(translate('Ik zal het laten zien.', spoken='I'), ("'ll show it.", [0.0, 0.0, 1.0], True))
         self.reply = ' will show it.'
-        self.assertEqual(translate('Ik zal het laten zien.', spoken='I'), ('will show it.', False))
+        self.assertEqual(translate('Ik zal het laten zien.', spoken='I'), ('will show it.', [0.0, 0.0, 1.0], False))
         self.reply = '. Then it.'
-        self.assertEqual(translate('Ik zal het laten zien.', spoken='I will.'), ('Then it.', False))
+        self.assertEqual(translate('Ik zal het laten zien.', spoken='I will.'), ('Then it.', [0.0, 1.0], False))
 
     def test_notes_and_live_context_go_before_the_text_and_are_read_when_changed(self):
         with tempfile.TemporaryDirectory(prefix='talkey-context-') as tmp:
@@ -440,7 +546,7 @@ class TranslatorTests(unittest.TestCase):
 
     def test_spoken_english_is_continued_without_its_sentence_end(self):
         translate = engine.Translator()
-        self.assertEqual(translate('heel de zin', spoken="Okay, I'm getting."), ('EN 1', False))
+        self.assertEqual(translate('heel de zin', spoken="Okay, I'm getting."), ('EN 1', [0.0, 1.0], False))
         # A prefill that ends a sentence makes the model stop, though the Dutch goes on.
         self.assertEqual(self.requests[-1]['messages'][-1], {'role': 'assistant', 'content': "Okay, I'm getting"})
 
@@ -487,7 +593,9 @@ class TranslateRuntimeTests(unittest.TestCase):
                 with (root/'contexts').open('a') as f: f.write(json.dumps(context)+'\\n')
             if (root/'fail-translator').exists(): raise RuntimeError('test translator down')
             english = 'EN:' + text
-            return (english[len(spoken):].strip() if spoken and english.startswith(spoken) else english), False
+            english = english[len(spoken):].strip() if spoken and english.startswith(spoken) else english
+            # This model expects a pause exactly after the words it writes a mark after.
+            return english, [1.0 if word[-1] in '.,;:!?' else 0.0 for word in english.split()], False
         def remember(self, text, english): pass
         def ends(self, text):
             return float((root/'ends').read_text()) if (root/'ends').exists() else 0.0
@@ -602,21 +710,22 @@ class TranslateRuntimeTests(unittest.TestCase):
 
     def test_agreed_english_is_spoken_before_the_pause(self):
         self.listen()
-        (self.root/'preview-lines').write_text('een twee\neen twee drie\n')
-        (self.root/'heard').write_text('een twee drie vier.\n')
+        (self.root/'preview-lines').write_text('een, twee\neen, twee drie\n')
+        (self.root/'heard').write_text('een, twee drie vier.\n')
         self.mute.unlink()
-        # The draft for "een twee" was kept when "drie" was heard, so it is spoken during the phrase.
-        self.wait_for(lambda: self.spoken() == b'EN:een twee')
+        # The draft for "een, twee" was kept when "drie" was heard, so it is spoken during the phrase,
+        # up to where the model expects a pause; "twee" waits for the next one.
+        self.wait_for(lambda: self.spoken() == b'EN:een,')
         self.assertEqual(self.status()['state'], 'hearing')
-        self.assertEqual(self.subtitles()[-1]['english'], 'EN:een twee')
+        self.assertEqual(self.subtitles()[-1]['english'], 'EN:een, twee')
         self.assertFalse(self.subtitles()[-1]['done'])
         self.mute.touch()
-        self.wait_for(lambda: self.spoken() == b'EN:een tweedrie vier.')
+        self.wait_for(lambda: self.spoken() == b'EN:een,twee drie vier.')
         self.wait_for(lambda: self.subtitles()[-1]['done'])
-        self.assertEqual(self.subtitles()[-1]['english'], 'EN:een twee drie vier.')
-        self.assertEqual([piece['text'] for piece in self.subtitles()[-1]['pieces']], ['EN:een twee', 'drie vier.'])
+        self.assertEqual(self.subtitles()[-1]['english'], 'EN:een, twee drie vier.')
+        self.assertEqual([piece['text'] for piece in self.subtitles()[-1]['pieces']], ['EN:een,', 'twee drie vier.'])
         log = (self.state/'translate.current/lines.log').read_text()
-        self.assertIn('spoken as: EN:een twee | drie vier.', log)
+        self.assertIn('spoken as: EN:een, | twee drie vier.', log)
         self.assertRegex(log, r'voice began [0-9.]+s after you did, -[0-9.]+s from your pause')
 
     def test_only_words_whisper_stands_by_are_translated(self):
@@ -637,36 +746,54 @@ class TranslateRuntimeTests(unittest.TestCase):
         # The final transcript after the pause is trusted whole.
         self.assertEqual(next(e['source'] for e in events if e['event'] == 'final_draft'), 'een drie vier vijf.')
 
-    def test_a_tick_fills_the_wait_between_pieces_only(self):
+    def test_english_without_a_likely_pause_waits_for_the_end_of_the_phrase(self):
+        self.listen()
+        (self.root/'preview-lines').write_text('een twee\neen twee drie\neen twee drie vier\n')
+        (self.root/'heard').write_text('een twee drie vier.\n')
+        self.mute.unlink()
+        # The agreed "EN:een twee" has no likely pause, so the voice gets nothing while the phrase is heard.
+        self.wait_for(lambda: (self.root/'preview-lines').read_text() == 'een twee drie vier\n')
+        time.sleep(.6)
+        self.assertEqual(self.status()['state'], 'hearing')
+        self.assertEqual(self.spoken(), b'')
+        self.mute.touch()
+        self.wait_for(lambda: self.subtitles()[-1]['done'])
+        self.wait_for(lambda: self.spoken() == b'EN:een twee drie vier.')
+        self.assertEqual([piece['text'] for piece in self.subtitles()[-1]['pieces']], ['EN:een twee drie vier.'])
+
+    def tick_sound(self):
         sounds = self.root/'sounds'; sounds.mkdir()
         with wave.open(str(sounds/'translate-tick.wav'), 'wb') as sound:
             sound.setnchannels(1); sound.setsampwidth(2); sound.setframerate(24000)
             sound.writeframes(b'TICK')
         self.env.update(TALKEY_TRANSLATE_TICK='1', TALKEY_SOUND_DIR=str(sounds))
+        # The tick, then the tenth of a second of silence the player needs to play it.
+        return b'TICK' + bytes(4800)
+
+    def test_ticks_fill_the_waits_before_and_inside_a_sentence_only(self):
+        tick = self.tick_sound()
         self.listen()
-        (self.root/'preview-lines').write_text('een twee\neen twee drie\n')
-        (self.root/'heard').write_text('een twee drie vier.\n')
+        (self.root/'preview-lines').write_text('een, twee\neen, twee drie\n')
+        (self.root/'heard').write_text('een, twee drie vier.\n')
         self.mute.unlink()
-        self.wait_for(lambda: self.spoken().startswith(b'EN:een twee'))
-        # The rest of the phrase is not agreed yet; the listener hears ticks, not silence.
-        self.wait_for(lambda: self.spoken().count(b'TICK') >= 2)
+        # Words are heard before any English is settled: the listener hears that English is coming.
+        self.wait_for(lambda: self.spoken().startswith(tick))
+        self.wait_for(lambda: b'EN:een,' in self.spoken())
+        # The rest of the sentence waits for the pause; the listener hears ticks, not silence.
+        self.wait_for(lambda: self.spoken().split(b'EN:een,')[1].count(b'TICK') >= 2)
         self.mute.touch()
-        self.wait_for(lambda: self.spoken().endswith(b'drie vier.'))
+        self.wait_for(lambda: self.spoken().endswith(b'twee drie vier.'))
         spoken = self.spoken()
-        self.assertTrue(spoken.startswith(b'EN:een tweeTICK'))
+        self.assertRegex(spoken, b'^(' + re.escape(tick) + b')+EN:een,(' + re.escape(tick) + b')+twee drie vier\\.$')
         time.sleep(1)
         self.assertEqual(self.spoken(), spoken, 'ticked after the phrase was spoken')
 
     def test_recording_keeps_each_phrase_as_heard_and_as_said(self):
-        sounds = self.root/'sounds'; sounds.mkdir()
-        with wave.open(str(sounds/'translate-tick.wav'), 'wb') as sound:
-            sound.setnchannels(1); sound.setsampwidth(2); sound.setframerate(24000)
-            sound.writeframes(b'TICK')
-        self.env.update(TALKEY_TRANSLATE_TICK='1', TALKEY_SOUND_DIR=str(sounds),
-                        TALKEY_TRANSLATE_RECORD='1')
+        self.tick_sound()
+        self.env.update(TALKEY_TRANSLATE_RECORD='1')
         self.listen()
-        (self.root/'preview-lines').write_text('een twee\neen twee drie\n')
-        (self.root/'heard').write_text('een twee drie vier.\nTot zo.\n')
+        (self.root/'preview-lines').write_text('een, twee\neen, twee drie\n')
+        (self.root/'heard').write_text('een, twee drie vier.\nTot zo.\n')
         self.mute.unlink()
         self.wait_for(lambda: self.spoken().count(b'TICK') >= 2)
         self.mute.touch()
@@ -678,11 +805,12 @@ class TranslateRuntimeTests(unittest.TestCase):
         with wave.open(str(session/'001-en.wav')) as said:
             self.assertEqual(said.getframerate(), 24000)
             english = said.readframes(said.getnframes())
-        # The mic carried the first piece, ticks in a real pause, then the rest.
-        self.assertTrue(english.startswith(b'EN:een twee'))
-        self.assertIn(b'\0' * 960 + b'TICK', english)
-        # The fake voice's text is an odd number of bytes; a 16-bit file drops the last one.
-        self.assertTrue(english.rstrip(b'\0').endswith(b'drie vier'))
+        # The mic carried ticks while English was on its way, the first piece, ticks in a real pause, then the rest.
+        self.assertTrue(english.startswith(b'TICK'))
+        self.assertIn(b'EN:een,', english)
+        self.assertIn(b'\0' * 960 + b'TICK', english.split(b'EN:een,')[1])
+        # A 16-bit file drops the last byte when the fake voice's text leaves an odd number of them.
+        self.assertRegex(english.rstrip(b'\0'), b'twee drie vier\\.?$')
         with wave.open(str(session/'001-nl.wav')) as heard:
             self.assertEqual(heard.getframerate(), 16000)
             self.assertGreater(heard.getnframes(), 0)
@@ -700,10 +828,10 @@ class TranslateRuntimeTests(unittest.TestCase):
     def test_the_trace_times_each_step_of_a_phrase_from_its_first_word(self):
         self.env.update(TALKEY_TRANSLATE_TRACE='1')
         self.listen()
-        (self.root/'preview-lines').write_text('een twee\neen twee drie\n')
-        (self.root/'heard').write_text('een twee drie vier.\n')
+        (self.root/'preview-lines').write_text('een, twee\neen, twee drie\n')
+        (self.root/'heard').write_text('een, twee drie vier.\n')
         self.mute.unlink()
-        self.wait_for(lambda: self.spoken() == b'EN:een twee')
+        self.wait_for(lambda: self.spoken() == b'EN:een,')
         self.mute.touch()
         trace = self.state/'translate.current/trace.jsonl'
         self.wait_for(lambda: trace.exists() and '"event": "spoken"' in trace.read_text())
@@ -719,11 +847,12 @@ class TranslateRuntimeTests(unittest.TestCase):
         self.assertGreaterEqual(start['detected'], .06)
         self.assertLess(start['audio_from'], 0)
         agreed = [event for event in events if event['event'] == 'agree' and event['result'] == 'spoken']
-        self.assertEqual([event['piece'] for event in agreed], ['EN:een twee'])
-        queued = [(event['text'], event['last']) for event in events if event['event'] == 'queue']
-        self.assertEqual(queued, [('EN:een twee', False), ('drie vier.', True)])
+        self.assertEqual([event['piece'] for event in agreed], ['EN:een, twee'])
+        # What the engine gives waits for a pause; the voice plays pieces that end at one.
+        queued = [(event['text'], event['last'], event['held']) for event in events if event['event'] == 'queue']
+        self.assertEqual(queued, [('EN:een, twee', False, 'twee'), ('drie vier.', True, '')])
         played = [event for event in events if event['event'] == 'play']
-        self.assertEqual([event['text'] for event in played], ['EN:een twee', 'drie vier.'])
+        self.assertEqual([event['text'] for event in played], ['EN:een,', 'twee drie vier.'])
         self.assertLess(names.index('tts_first'), names.index('play'))
         for event in played:
             self.assertLessEqual(0, event['start'])
@@ -757,9 +886,9 @@ class TranslateRuntimeTests(unittest.TestCase):
         contexts = {json.loads(line) for line in (self.root/'contexts').read_text().splitlines()}
         self.assertEqual(contexts, {'Planning van het team.'})
 
-    def test_empty_and_caption_hallucinations_are_not_spoken(self):
+    def test_a_phrase_without_words_is_not_spoken(self):
         self.listen()
-        self.say('...', 'Ondertiteling door de Amara.org gemeenschap', 'Hallo.')
+        self.say('...', 'Hallo.')
         self.wait_for(lambda: self.spoken() == b'EN:Hallo.')
 
     def test_monitor_also_plays_on_the_default_output(self):

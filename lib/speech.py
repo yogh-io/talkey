@@ -1,4 +1,4 @@
-"""Shared local Whisper requests and explicit end-of-message cue matching."""
+"""Shared local Whisper requests, explicit end-of-message cue matching, and the marks text pauses at."""
 import io
 import json
 import re
@@ -6,6 +6,11 @@ import sys
 import urllib.request
 import uuid
 import wave
+
+# Marks that end a clause or a sentence: written text pauses after them.
+PAUSES = (".", ",", ";", ":", "!", "?", "…")
+# A translation pauses where its model thinks a pause more likely than not.
+PAUSE_P = 0.5
 
 
 def wav_bytes(pcm, sample_rate=16000, channels=1):
