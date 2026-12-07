@@ -47,6 +47,19 @@ SLOWEST, FASTEST = 0.9, 1.2
 GUARD = 0.5
 # In a phrase longer than this, a shorter pause ends it, so a monologue still flows out.
 QUICK_AFTER_MS, QUICK_SILENCE_MS = 4000, 250
+# The voice is scaled so its speech sits at this level in dBFS, however loud the voice sample was.
+VOICE_LEVEL_DB = -20
+
+
+def speech_level(pcm, rate):
+    """Loudness of 16-bit mono speech in dBFS: the RMS of its 20 ms frames within 30 dB of the loudest."""
+    import numpy as np
+    n = rate // 50
+    samples = np.frombuffer(pcm[:len(pcm) // (2 * n) * 2 * n], np.int16) / 32768
+    power = (samples.reshape(-1, n) ** 2).mean(1)
+    if not power.size or not power.max():
+        raise ValueError('the voice made no sound')
+    return 10 * math.log10(power[power >= power.max() / 1000].mean())
 
 
 def wait_sound(rate):
@@ -197,6 +210,7 @@ class Voice:
         speed = setting('TRANSLATE_SPEED', '0.95', 0.5, 1.5)
         self.stretch = Stretch(speed, self.sample_rate)
         self.pace = lambda: speed
+        self.gain = 1.0
         # Seconds of voice per character at its own pace, over the latest pieces.
         self.rates = deque(maxlen=20)
         self.previous = None
@@ -232,7 +246,7 @@ class Voice:
                 if not len(loud):
                     continue
                 chunk, onset = chunk[max(0, int(loud[0]) - int(self.ONSET_S * self.sample_rate)):], False
-            held += (chunk.clamp(-1, 1) * 32767).to(self.torch.int16).numpy().tobytes()
+            held += ((chunk * self.gain).clamp(-1, 1) * 32767).to(self.torch.int16).numpy().tobytes()
             # The tail is only known to be unwanted once the piece turns out not to be the last.
             ready = len(held) if last else len(held) - tail
             if ready > 0:
@@ -254,6 +268,10 @@ class Voice:
     def end(self):
         """The phrase is over; the next piece starts a new utterance."""
         self.previous = None
+
+    def calibrate(self, pcm):
+        """Scale what the voice says from now on to VOICE_LEVEL_DB, judged from pcm it just made."""
+        self.gain *= 10 ** ((VOICE_LEVEL_DB - speech_level(pcm, self.sample_rate)) / 20)
 
 
 class Interpreter:
@@ -596,12 +614,15 @@ class Interpreter:
             warming = pool.submit(self.engine.start)
             try:
                 self.voice = Voice(self.voice_path)
-                # Also the first measure of how long the voice takes to start and to say a sentence.
-                began = time.monotonic()
-                for i, _ in enumerate(self.voice.stream('Hello, this is how the voice sounds today.')):
+                # Also the first measure of how long the voice takes to start and to say a
+                # sentence, and of how loud it is.
+                began, said = time.monotonic(), b''
+                for i, pcm in enumerate(self.voice.stream('Hello, this is how the voice sounds today.')):
                     if not i:
                         self.first_audio.append(time.monotonic() - began)
+                    said += pcm
                 self.voice.end()
+                self.voice.calibrate(said)
                 self.voice.pace = self.pace
                 warming.result()
             except BaseException:

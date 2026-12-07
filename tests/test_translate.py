@@ -1,4 +1,5 @@
 """Translate mode with fake audio devices, VAD, recognition, translation and voice."""
+from array import array
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.machinery
 import importlib.util
@@ -73,6 +74,18 @@ def offer(agreement, words, english, ends=0.0, joined=False):
     """A draft from a model that expects a pause exactly after the words it writes a mark after."""
     return agreement.offer(words, english, [1.0 if word[-1] in '.,;:!?' else 0.0 for word in english.split()],
                            ends, joined)
+
+
+class SpeechLevelTests(unittest.TestCase):
+    def test_the_level_is_the_speech_s_not_the_pauses_between(self):
+        rate = 24000
+        tone = [round(3277 * math.sin(2 * math.pi * 200 * i / rate)) for i in range(rate)]
+        pcm = array('h', tone + [0] * rate).tobytes()
+        self.assertAlmostEqual(worker.speech_level(pcm, rate), 20 * math.log10(3277 / 32768 / math.sqrt(2)), 1)
+
+    def test_silence_has_no_level(self):
+        with self.assertRaisesRegex(ValueError, 'no sound'):
+            worker.speech_level(bytes(9600), 24000)
 
 
 class AgreementTests(unittest.TestCase):
@@ -584,6 +597,7 @@ class TranslateRuntimeTests(unittest.TestCase):
         def stream(self, text, last=True, joined=False): yield text.encode()
         def seconds(self, text): return len(text) * .1
         def end(self): pass
+        def calibrate(self, pcm): pass
     class FakeTranslator:
         def context(self):
             notes = root/'notes'

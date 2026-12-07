@@ -93,6 +93,10 @@ Before it speaks, it is given a short recording of you, and it carries on as the
 same speaker: your timbre, your accent, your intonation. The model itself never
 changes. That is why a few seconds of recording are enough, and why the quality
 of that recording matters so much (see [Getting your voice right](#getting-your-voice-right)).
+Its loudness is the one thing talkey does not keep: when translation starts, it
+measures the voice on a test sentence and scales it so speech sits around
+-20 dBFS, a normal microphone level. A quiet recording still sounds worse,
+because its noise is scaled up with it.
 
 ## Choosing the engine
 

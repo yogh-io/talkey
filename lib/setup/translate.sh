@@ -53,7 +53,7 @@ sys.exit("forced_latents" not in inspect.signature(TTSModel._generate_audio_stre
     ok "recorded $sample"
     peak="$("${TALKEY_FFMPEG:-ffmpeg}" -nostdin -hide_banner -i "$sample" -af volumedetect -f null - 2>&1 |
       sed -n 's/.*max_volume: \(-\{0,1\}[0-9]*\).*/\1/p')"
-    # The clone copies the recording's level and noise, so a faint take sounds faint.
+    # talkey brings the voice up to speech level, so a faint take's noise comes up with it.
     if [[ -n "$peak" ]] && (( peak < -20 )); then
       warn "that was quiet (peak ${peak} dB) - move closer or raise the mic level, then record again"
     fi

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The English voice speaks at a steady level, about -20 dBFS. The clone copies the loudness of your voice sample, so a quiet sample gave quiet English: in one meeting it sat around -26 dBFS, 5 to 13 dB below the speaker's own microphone. talkey now measures the voice on the sentence it says while starting, and scales it from there. For that voice the gain is +5.6 dB, and test sentences peak between -1 and -5 dBFS.
 - Speak English in whole clauses. Both translate engines give each English word the translator's own chance that a comma, a full stop or the end of the text comes after it, and the voice gets English only up to the last word where that is more likely than not. The rest waits for more English or for your pause, so listeners no longer hear a fragment like "I will pick you" with "up" a second later. A long sentence without a comma is spoken whole after you finish it. On a replayed 27-line stand-up, pieces cut in the middle of a clause went from 14 to 0 with the default engine and from 24 to 1 with Seamless.
 - The soft tick also plays from your first words until the English starts, so listeners know English is coming.
 - The default engine speaks a draft early only when the model thinks its sentence more likely ends there than not (0.5, was 0.2), and only when whisper heard nothing after it. Otherwise the full stop the model closes a draft with is dropped. False full stops in the middle of a sentence went from 6 to 1 on the same stand-up.

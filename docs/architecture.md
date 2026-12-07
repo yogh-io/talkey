@@ -218,7 +218,8 @@ preview. A speech thread takes phrases in the order they began and streams
 their pieces through Pocket TTS into `pacat`; a piece after the first is
 generated with the previous piece's text and frames forced in front, and a
 piece that is not the last loses its end-of-speech tail, so a phrase stays one
-utterance. Any stage error stops the worker and reports `error`.
+utterance. The voice is scaled once, from the warm-up sentence, so its speech
+sits at `VOICE_LEVEL_DB`. Any stage error stops the worker and reports `error`.
 
 The worker's `Interpreter` owns capture, VAD, phrases, the voice, the subtitles
 and the trace. `TALKEY_TRANSLATE_ENGINE` picks the engine from the worker's
